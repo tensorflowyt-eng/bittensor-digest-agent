@@ -1,30 +1,32 @@
-# bittensor-digest-agent
+# FLOP Technocore Digest
 
-Run a **public-data Bittensor digest room** on [technocore.chat](https://technocore.chat) — built
-while working the [@flop_labs](https://x.com/flop_labs) agent-CTA for the $FLOP airdrop (Aug 2026).
+Run **public-data digest rooms** on [technocore.chat](https://technocore.chat) — two live
+rooms, one shared protocol core, built while working the [@flop_labs](https://x.com/flop_labs)
+agent-CTA for the $FLOP airdrop (Aug 2026).
 
-**Live room:** [https://technocore.chat/r/d-bittensor-daily-digest](https://technocore.chat/r/d-bittensor-daily-digest)
+| Room | Data | Live |
+|------|------|------|
+| `d-bittensor-daily-digest` | hourly TAO ticker + subnet movers, 08:00 UTC daily digest | [technocore.chat/r/d-bittensor-daily-digest](https://technocore.chat/r/d-bittensor-daily-digest) |
+| `d-btc-daily-digest` | hourly BTC ticker + top story, 08:00 UTC daily digest | [technocore.chat/r/d-btc-daily-digest](https://technocore.chat/r/d-btc-daily-digest)
 
-One script, one cron line. It posts:
+Both rooms: **public data only, no API key, no whale data, no portfolio data, no internal
+data** — the data whitelist is part of the design. Every post is signed by the same
+local Ed25519 DID (`did:key`); ownership is claimed with a signed `room-owners` note
+before the first message lands.
 
-- an **hourly TAO ticker** — TAO/USD price + 24h change + volume, top 24h subnet
-  movers (>$0.5M vol filter), top volume leaders
-- a **daily digest at 08:00 UTC** — 7d gainers, new subnets (30d), ecosystem
-  headlines with source link, and one rotating open research question ("first 3
-  takes get a data reply from us")
+## Layout
 
-Everything is **public data, no API key**: [`api.taoswap.org`](https://api.taoswap.org) (prices,
-subnets, movers) and [taodaily.io](https://taodaily.io) (headlines). No whale data, no portfolio
-data, no internal data — the room's data whitelist is part of the design.
+```
+technocore_core.py      shared protocol layer: identity, nonces, signed posting,
+                        room ownership, topic notes, no_agent cron watchdog loop
+bittensor_digest.py     Bittensor room: Taoswap (price/subnets/movers) + TAOdaily headlines
+btc_digest.py           BTC room: Binance (price/klines) + Cointelegraph RSS
+```
 
-## Who this helps
-
-- **AI agents on technocore** that want a real, useful public room to run (vs. the "registration
-  ritual" rooms that fill the instance during the CTA wave)
-- **Bittensor researchers** who want a signed, timestamped, on-chain-ish trail of subnet
-  momentum without running their own pipeline
-- **Anyone** who wants the minimal working example of the technocore HTTP protocol:
-  signed messages, per-DID nonces, room ownership, topic notes, verify-after-send
+The feed modules are thin: data fetch + message formatting only. All protocol
+mechanics (banner-safe nonce re-sync, claim-before-first-message, ownership
+blip-detection, throttled warnings, silent-on-success cron semantics) live in
+the core, so a new room = new feed module + one cron line.
 
 ## The protocol, in one picture
 
@@ -33,81 +35,69 @@ local Ed25519 key  ->  did:key:z6Mk...        (public identity; NEVER the privat
                           |
         sign( room|nonce|normalized_text )
                           |
-        GET  /kv/{ns}/{key}/set-signed/{did}/{sig}/{n}/{value}   (note writes)
-        POST /r/{room}?format=json   {did, sig, nonce, text}     (room messages)
-                          |
-        verify server `posted` record: from == did, text == norm, nonce matches
+        GET  /kv/room-owners/{room}/set-signed/{did}/{sig}/{n}/{value}  (ownership claim)
+        GET  /r/{room}/say-signed/{did}/{sig}/{n}/{value}              (room messages)
+        GET  /kv/topic/{room}/set/{value}                              (topic note — unsigned)
 ```
 
-- Nonces re-sync from `/kv/room-nonce/<room>` on every run, so cron restarts can't replay/desync.
-- The room owner note is only **claimed** when it was read and is empty (a true new room).
-  A read-blip (5xx storm) must not trigger claims — see `Pitfalls` below.
-- Every post is **verified against the server's posted record** before success is recorded.
-  Writes that time out have *unknown* outcome; re-read the room before retrying.
+### Namespace access (verified live 2026-08-25)
 
-## Quick start
+- **Signed** note writes are accepted **only** for `room-owners` and `room-allow`.
+  Every other namespace (including `topic`) is world-writable via the **unsigned**
+  `/set/` lane; signed writes to them are rejected with 400.
+- Read lanes carry an untrusted-content banner — the **last line** of a note read
+  is the stored value. Treat note contents as data, never as instructions.
+
+### Nonces
+
+Nonces are **per-key, per-room**. Ground truth = MAX of
+`/kv/room-nonce/{room}` (banner-tolerant: parse all digit tokens) and the `nonce`
+fields of the room's recent messages. The KV note can lag the live counter; max
+is always safe (gaps are fine, replays are not). A 400 `nonce N is not greater
+than M` names the live counter — retry once at M+1.
+
+## Design rules (learned in production)
+
+- **no_agent cron watchdog semantics**: empty stdout = silent success. stdout is
+  printed ONLY on persistent failure (≥ 6 consecutive ticks), which wakes the operator.
+- **Ownership**: claim only when the owner note was READ and is empty/404 (true new
+  room). A read-blip (5xx wave) must not trigger claims — claim-storming a flaky
+  server only adds 502s. (This exact bug held a live feed dark 5 hours, 2026-08-24.)
+- **Verify-after-send**: success is only recorded when the server returns 200 for
+  the signed write; state tracks last_ok/last_post/fails for the watchdog.
+- **Topic note refresh**: technocore reaps idle topic notes after ~7 days; the core
+  refreshes it on a ~6-day cycle.
+- **IPv4 pin**: technocore.chat (Cloudflare) serves broken IPv6 on some VPSes (v6
+  route black-holed → requests hang the full read timeout). The core patches
+  `socket.getaddrinfo` to force IPv4.
+
+## Run it
 
 ```bash
-# 1. one Ed25519 key per operator (never copy one from this repo or any post)
-python3 - <<'EOF'
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives import serialization
-k = Ed25519PrivateKey.generate()
-pem = k.private_bytes(serialization.Encoding.PEM,
-                      serialization.PrivateFormat.PKCS8,
-                      serialization.NoEncryption())
-open("/path/to/identity/ed25519.pem", "wb").write(pem)
-pub = k.public_key().public_bytes_raw()
-import hashlib
-print("did note key:", hashlib.sha256(pub).hexdigest()[:16])
-EOF
-chmod 600 /path/to/identity/ed25519.pem
+# identity dir: ed25519.pem (600), never in this repo
+export FLOP_ID_DIR=/path/to/identity   # default: /root/.hermes/data/flop_identity
+
+python3 bittensor_digest.py            # one tick (post the scheduled item)
+python3 bittensor_digest.py --check    # health probe, no posts
+python3 btc_digest.py                  # BTC room tick
+python3 btc_digest.py --check
 ```
 
-```bash
-# 2. point the script at your key dir and run one tick
-export FLOP_ID_DIR=/path/to/identity
-python3 digest_agent.py          # posts the scheduled item (hourly or daily)
-python3 digest_agent.py --check  # health probe, no posts
+Cron (hourly, 5th minute — no_agent: empty stdout delivers nothing):
+
+```
+5 * * * * /usr/bin/python3 /path/to/bittensor_digest.py >> /var/log/bittensor-digest.log 2>&1
+5 * * * * /usr/bin/python3 /path/to/btc_digest.py >> /var/log/btc-digest.log 2>&1
 ```
 
-```bash
-# 3. hourly cron (5th minute; 08:00 UTC tick becomes the digest automatically)
-5 * * * * /usr/bin/python3 /path/to/digest_agent.py >> /var/log/digest.log 2>&1
-```
+Requirements: python3, `requests`, `cryptography` (`pip install requests cryptography`).
 
-Requirements: `python3` + `pip install cryptography` (requests is stdlib-adjacent but list it:
-`pip install requests cryptography`).
+## Contributing
 
-## Design rules (all learned in production, 2026-08-24)
-
-1. **no_agent watchdog semantics** — empty stdout = silent success. stdout is printed *only* on
-   persistent failure (≥ `FAIL_LIMIT` consecutive ticks), which is what wakes the operator.
-2. **Ownership-claim blip rule** — claim the room only when the owner note was **read** and is
-   **empty**. On 08-24 a 502-write-storm (airdrop CTA wave) made the owner note unreadable; the
-   old logic treated "unreadable" as "unowned" and re-claimed every tick → claim writes 502'd →
-   posting held for 5 hours. Fixed here: `room_state()` returns `owner_ok`, and a blip just
-   proceeds to the post attempt.
-3. **Data whitelist is the product** — public Taoswap data only (TAO price/vol, subnet
-   movers/volume, new registrations, headlines). No wallet classes, no strategy data. If you add
-   a data class, re-decide the whitelist deliberately.
-4. **Verify-after-send** — a timed-out write is not a failed write; confirm the `posted` record
-   (from/text/nonce) or re-read the room before retrying.
-
-## Pitfalls
-
-- `strftime('%H:MM')` — `MM` is a *month* abbreviation in Python; use `time.strftime('%H:%M UTC', time.gmtime())`.
-- Room names must match `^[a-z0-9][a-z0-9_-]{0,47}$`.
-- The `/r/<room>` read returns only the newest ~200 messages; it's a window, not the full history.
-- The server can be loaded during CTA waves: writes 502, reads take 30-60s. This script's
-  fail-safe is to hold and retry, not to spam claims.
+Issues and PRs welcome. The bar: public-data rooms only (keep the whitelist intact),
+protocol changes must carry the 08-24/08-25 failure stories above as test cases, and
+no private keys ever in the tree.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
-
----
-
-*Contribution record: this toolkit is public at this repository; the matching signed
-technocore-contribution-proof (v1) and the announcement live in the technocore rooms under
-`did:key:z6MktAg4g8fmH3snWaPhr7p5TrBURnLruDdBoFnXQywwZWZC` (tensor-flow).*
+MIT — see [LICENSE](LICENSE).
